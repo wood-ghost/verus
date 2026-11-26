@@ -2,10 +2,10 @@ use crate::ast::{
     ArithOp, AssertQueryMode, AtomicallyKind, AutospecUsage, BinaryOp, BitshiftBehavior, BitwiseOp,
     BoundsCheck, ByRef, CallTarget, ComputeMode, Constant, Div0Behavior, Dt, Expr, ExprX, FieldOpr,
     Fun, Function, Ident, IntRange, IntegerTypeBoundKind, InvAtomicity, Label, LogicalOp,
-    LoopInvariantKind, MaskSpec, Mode, OverflowBehavior, PatternBinding, PatternX, Place, PlaceX,
-    SignedDivEdgeCaseBehavior, SpannedTyped, Stmt, StmtX, Typ, TypX, Typs, UnaryOp, UnaryOpr,
-    UninterpretedFloatBinaryOp, UnwindSpec, VarAt, VarBinder, VarBinderX, VarBinders, VarIdent,
-    VarIdentDisambiguate, VariantCheck, VirErr,
+    LoopInvariantKind, LoopSource, MaskSpec, Mode, OverflowBehavior, PatternBinding, PatternX,
+    Place, PlaceX, SignedDivEdgeCaseBehavior, SpannedTyped, Stmt, StmtX, Typ, TypX, Typs, UnaryOp,
+    UnaryOpr, UninterpretedFloatBinaryOp, UnwindSpec, VarAt, VarBinder, VarBinderX, VarBinders,
+    VarIdent, VarIdentDisambiguate, VariantCheck, VirErr,
 };
 use crate::ast::{BuiltinSpecFun, CrateId, Exprs};
 use crate::ast_util::{
@@ -2671,6 +2671,8 @@ pub(crate) fn expr_to_stm_opt(
             invs,
             decrease,
             atomic_call,
+            known_no_back_edge,
+            source,
         } => {
             let is_for_loop = *is_for_loop;
             let produces_value =
@@ -2709,7 +2711,13 @@ pub(crate) fn expr_to_stm_opt(
                 // in the same query
                 return Err(error(
                     &expr.span,
-                    "loop with `loop_isolation(false)` contains `break` statement inside a nested loop with `loop_isolation(true)`",
+                    format!(
+                        "{:} contains `break` statement inside a nested loop with `loop_isolation(true)`",
+                        match source {
+                            LoopSource::Loop => "loop with `loop_isolation(false)`",
+                            LoopSource::BreakableBlock => "breakable block",
+                        }
+                    ),
                 ));
             }
             let has_user_break = num_breaks > if is_for_loop { 1 } else { 0 };
@@ -2901,6 +2909,7 @@ pub(crate) fn expr_to_stm_opt(
                     modified_vars: None,
                     pre_modified_params_incl: None,
                     pre_modified_params_excl: None,
+                    known_no_back_edge: *known_no_back_edge,
                 },
             );
 
@@ -3806,7 +3815,7 @@ pub(crate) fn expr_to_stm_opt(
                 ExprX::Call {
                     target: CallTarget::Fun(
                         crate::ast::CallTargetKind::Static,
-                        fun!(CrateId::Vstd => "future", "exec_await"),
+                        fun!(CrateId::Vstd => "future"; "exec_await"),
                         Arc::new(vec![e.typ.clone()]),
                         Arc::new(vec![]),
                         attrs,
@@ -4002,6 +4011,23 @@ fn binary_op_exp(
             assume_fp_postcondition(&var_ident, e1, e2, op, &e1.typ, typ, span),
         ];
         return (stms, exp);
+    } else if let BinaryOp::BoolInequality(ineq_op) = op {
+        // (a < b) == (!a && b)
+        let (neg_l, neg_r, bin_op) = match ineq_op {
+            crate::ast::InequalityOp::Lt => (Some(UnaryOp::Not), None, sst::BinaryOp::And),
+            crate::ast::InequalityOp::Gt => (None, Some(UnaryOp::Not), sst::BinaryOp::And),
+            crate::ast::InequalityOp::Le => (Some(UnaryOp::Not), None, sst::BinaryOp::Or),
+            crate::ast::InequalityOp::Ge => (None, Some(UnaryOp::Not), sst::BinaryOp::Or),
+        };
+        let l = match neg_l {
+            Some(op) => SpannedTyped::new(&e1.span, &bool_typ(), ExpX::Unary(op, e1.clone())),
+            None => e1.clone(),
+        };
+        let r = match neg_r {
+            Some(op) => SpannedTyped::new(&e2.span, &bool_typ(), ExpX::Unary(op, e2.clone())),
+            None => e2.clone(),
+        };
+        SpannedTyped::new(span, &bool_typ(), ExpX::Binary(bin_op, l, r))
     } else {
         let pure_op = match op {
             // Ops with side-effects are turned into sst ops without side-effects
@@ -4021,6 +4047,7 @@ fn binary_op_exp(
             BinaryOp::Arith(ArithOp::TruncatingMod(_, _)) => unreachable!(),
             BinaryOp::Arith(ArithOp::TruncatingDiv(_, _)) => unreachable!(),
             BinaryOp::UninterpretedFloat(..) => unreachable!(),
+            BinaryOp::BoolInequality(..) => unreachable!(),
 
             // Pure ops
             BinaryOp::BoolOrNoSC => sst::BinaryOp::Or,
@@ -4635,6 +4662,7 @@ fn stmt_to_stm(
                     by_ref: ByRef::No,
                     typ,
                     copy: _,
+                    move_exec_to_proof_okay: _,
                 }) => (name, typ),
                 _ => panic!("internal error: Decl should have been simplified by ast_simplify"),
             };

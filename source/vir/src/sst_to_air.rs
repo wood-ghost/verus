@@ -1,6 +1,6 @@
 use crate::ast::{
-    ArrayKind, AssertQueryMode, BitwiseOp, CrateId, Dt, FieldOpr, Fun, Ident, Idents, InequalityOp,
-    IntRange, IntegerTypeBitwidth, IntegerTypeBoundKind, Label, Mode, Path, PathX, Primitive,
+    ArrayKind, AssertQueryMode, BitwiseOp, Dt, FieldOpr, Fun, Ident, Idents, InequalityOp,
+    IntRange, IntegerTypeBitwidth, IntegerTypeBoundKind, Label, Mode, Path, Primitive,
     ProofNoteLabel, SpannedTyped, Typ, TypDecoration, TypDecorationArg, TypX, Typs, UnaryOp,
     UnaryOpr, UnwindSpec, VarAt, VarIdent, VirErr,
 };
@@ -143,7 +143,7 @@ pub(crate) fn monotyp_to_path(ctx: &Ctx, typ: &MonoTyp) -> Path {
                 .monotyp_decorate2(*dec, &typs.iter().map(|t| monotyp_to_path(ctx, t)).collect());
         }
     };
-    Arc::new(PathX { krate: CrateId::Internal, segments: Arc::new(vec![id]) })
+    crate::def::internal_path(id.to_string())
 }
 
 pub(crate) fn typ_to_air(ctx: &Ctx, typ: &Typ) -> air::ast::Typ {
@@ -2575,6 +2575,7 @@ fn loop_to_stmts(
         au_branch_bool,
         pre_modified_params_incl,
         pre_modified_params_excl,
+        known_no_back_edge,
     } = &stm.x
     else {
         unreachable!()
@@ -2682,7 +2683,7 @@ fn loop_to_stmts(
     */
 
     let mut air_body: Vec<Stmt> = state.static_prelude.clone();
-    if !loop_isolation {
+    if !loop_isolation && !known_no_back_edge {
         air_body.push(Arc::new(StmtX::Snapshot(snapshot_ident(SNAPSHOT_LOOP))));
         let start = air_body.len();
         modified_vars.emit_havocs(ctx, SNAPSHOT_LOOP, &mut air_body);
@@ -2733,10 +2734,12 @@ fn loop_to_stmts(
             air_body.extend(assert_free_pre_stmts);
 
             // Havoc all vars that might be modified during the loop
-            air_body.push(Arc::new(StmtX::Snapshot(snapshot_ident(SNAPSHOT_BOUNDARY))));
-            let start = air_body.len();
-            modified_vars.emit_havocs(ctx, SNAPSHOT_BOUNDARY, &mut air_body);
-            notify_emitted_havocs(ctx, stm, modified_vars, &air_body[start..]);
+            if !known_no_back_edge {
+                air_body.push(Arc::new(StmtX::Snapshot(snapshot_ident(SNAPSHOT_BOUNDARY))));
+                let start = air_body.len();
+                modified_vars.emit_havocs(ctx, SNAPSHOT_BOUNDARY, &mut air_body);
+                notify_emitted_havocs(ctx, stm, modified_vars, &air_body[start..]);
+            }
         }
     }
 
